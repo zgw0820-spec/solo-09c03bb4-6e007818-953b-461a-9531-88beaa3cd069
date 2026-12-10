@@ -371,6 +371,246 @@ def validate_top_level(
 
 
 # ---------------------------------------------------------------------------
+# 低内存流式严格扫描：不构建 Element 树，供大批量 / 超高密度文档摄取使用
+#
+# 与 :func:`parse_document` 执行完全相同的结构规则与错误定位，
+# 但每个容器只保留“同层键名集合”（数组靠连续下标校验，不需要集合），
+# 30 万元素的数组也只做 O(n) 顺序前进，内存与元素总数无关。
+# ---------------------------------------------------------------------------
+@dataclass
+class ScanResult:
+    """单帧流式扫描结果：只保留顶层契约字段与规模计数。"""
+
+    doc_id: str | None = None
+    rev: int | None = None
+    deleted: bool | None = None
+    element_count: int = 0
+    max_depth: int = 0
+    #: 顶层保留字段的线类型与起始偏移（供语义校验给出精确位置）
+    top_fields: dict[str, tuple[int, int, object]] | None = None
+
+
+def _scan_value(
+    cur: "_Cursor",
+    type_byte: int,
+    depth: int,
+    name: str,
+    elem_start: int,
+    scan: ScanResult,
+    capture: dict[str, tuple[int, int, object]] | None,
+) -> None:
+    if type_byte == TYPE_STRING:
+        length_pos = cur.pos
+        byte_len = cur.read_int32("读取字符串长度")
+        if byte_len < 1:
+            raise cur._err(f"字符串长度非法: {byte_len}（至少含 1 个终止字节）", length_pos)
+        cur.need(byte_len, "读取字符串内容")
+        start = cur.pos
+        raw = cur.buf[start : start + byte_len]
+        cur.pos = start + byte_len
+        if raw[-1] != 0x00:
+            raise cur._err("字符串缺少 NUL 终止符（截断）", start)
+        try:
+            value = raw[:-1].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise cur._err(f"字符串不是合法 UTF-8: {exc.reason}", start) from None
+        if capture is not None and name in ("_id",):
+            capture[name] = (type_byte, elem_start, value)
+        return
+
+    if type_byte == TYPE_BINARY:
+        length_pos = cur.pos
+        byte_len = cur.read_int32("读取二进制长度")
+        if byte_len < 0:
+            raise cur._err(f"二进制长度为负: {byte_len}", length_pos)
+        subtype = cur.read_byte("读取二进制子类型")
+        cur.need(byte_len, "读取二进制内容")
+        cur.pos += byte_len
+        return
+
+    if type_byte == TYPE_BOOLEAN:
+        at = cur.pos
+        b = cur.read_byte("读取布尔值")
+        if b not in (0x00, 0x01):
+            raise cur._err(f"布尔值必须为 0x00 或 0x01，实际 0x{b:02x}", at)
+        if capture is not None and name == "deleted":
+            capture[name] = (type_byte, elem_start, b == 0x01)
+        return
+
+    if type_byte == TYPE_NULL:
+        return
+
+    if type_byte == TYPE_INT32:
+        value = cur.read_int32()
+        return
+
+    if type_byte == TYPE_INT64:
+        value = cur.read_int64()
+        if capture is not None and name == "rev":
+            capture[name] = (type_byte, elem_start, value)
+        return
+
+    # document / array：同缓冲子游标，长度边界检查与树解析路径一致
+    sub_start = cur.pos
+    cur.need(4, "读取内层容器长度")
+    sub_len = int.from_bytes(cur.buf[sub_start : sub_start + 4], "little", signed=True)
+    sub = cur.sub_cursor(sub_start, sub_len)
+    _scan_container(sub, depth + 1, type_byte == TYPE_ARRAY, scan)
+    cur.pos = sub_start + sub_len
+
+
+def _scan_container(
+    cur: "_Cursor", depth: int, is_array: bool, scan: ScanResult
+) -> None:
+    if depth > MAX_DEPTH:
+        raise cur._err(f"嵌套深度超过上限 {MAX_DEPTH}")
+    if depth > scan.max_depth:
+        scan.max_depth = depth
+
+    len_pos = cur.pos
+    declared_len = cur.read_int32("读取容器长度")
+    if declared_len < 5:
+        raise cur._err(f"容器长度非法: {declared_len}（最小为 5）", len_pos)
+
+    container_start = len_pos
+    body_end = container_start + declared_len
+    if body_end > cur.end:
+        raise cur._err(
+            f"容器声明长度 {declared_len} 越出父边界"
+            f"（父容器结束于偏移 {cur.end}）",
+            len_pos,
+        )
+
+    # 数组键名按连续下标强校验，无需键名集合；文档才需要同层重名检测。
+    seen_names: set[str] | None = None if is_array else set()
+    array_index = 0
+
+    while True:
+        if cur.pos >= body_end:
+            raise cur._err("容器缺少 NUL 终止符（截断）")
+        type_byte = cur.buf[cur.pos]
+        if type_byte == 0x00:
+            term_pos = cur.pos
+            cur.pos += 1
+            if cur.pos != body_end:
+                raise cur._err("容器终止符后仍有多余字节，长度与实际内容不一致", term_pos)
+            return
+
+        elem_start = cur.pos
+        cur.pos += 1  # 类型字节
+        if type_byte not in ALLOWED_TYPES:
+            raise cur._err(
+                f"不支持或非法的元素类型 0x{type_byte:02x}（仅允许 BSON v1.1 "
+                "string/document/array/binary/boolean/null/int32/int64）",
+                elem_start,
+            )
+
+        name = cur.read_cstring()
+        if is_array:
+            expected = str(array_index)
+            if name != expected:
+                raise cur._err(
+                    f"数组键名必须为从 0 起的连续十进制字符串，"
+                    f"期望 {expected!r}，实际 {name!r}",
+                    elem_start,
+                )
+            array_index += 1
+        elif name in seen_names:
+            raise cur._err(f"同层重名键 {name!r}", elem_start)
+        if seen_names is not None:
+            seen_names.add(name)
+
+        scan.element_count += 1
+        # 仅顶层容器收集契约字段；嵌套容器传 None
+        capture = scan.top_fields if depth == 0 else None
+        _scan_value(cur, type_byte, depth, name, elem_start, scan, capture)
+
+
+def scan_frame(
+    frame: bytes, doc_index: int = 0, stream_offset: int = 0
+) -> ScanResult:
+    """严格流式扫描一帧并完成顶层契约校验，返回轻量 :class:`ScanResult`。
+
+    失败抛 :class:`BSONValidationError`（携带文档号与源流绝对字节偏移）。
+    """
+    if len(frame) < 4:
+        raise BSONValidationError(
+            "帧长度不足 4 字节，无法读取文档长度（截断）", doc_index, stream_offset
+        )
+    declared = int.from_bytes(frame[:4], "little", signed=True)
+    if declared < 5:
+        raise BSONValidationError(
+            f"顶层文档长度非法: {declared}（最小为 5）", doc_index, stream_offset
+        )
+    if declared != len(frame):
+        raise BSONValidationError(
+            f"顶层文档声明长度 {declared} 与实际帧长 {len(frame)} 不一致"
+            "（截断或尾随多余字节）",
+            doc_index,
+            stream_offset,
+        )
+
+    scan = ScanResult(top_fields={})
+    cur = _Cursor(frame, doc_index, stream_offset, 0, len(frame))
+    _scan_container(cur, depth=0, is_array=False, scan=scan)
+
+    fields = scan.top_fields or {}
+    id_field = fields.get("_id")
+    if id_field is None:
+        raise BSONValidationError(
+            "顶层缺少必填字段 _id", doc_index, stream_offset
+        )
+    id_type, id_start, id_value = id_field
+    if id_type != TYPE_STRING or id_value == "":
+        raise BSONValidationError(
+            "顶层 _id 必须为非空字符串",
+            doc_index,
+            stream_offset + id_start,
+        )
+
+    rev_field = fields.get("rev")
+    if rev_field is None:
+        raise BSONValidationError(
+            "顶层缺少必填字段 rev", doc_index, stream_offset
+        )
+    rev_type, rev_start, rev_value = rev_field
+    if rev_type != TYPE_INT64:
+        raise BSONValidationError(
+            "顶层 rev 必须为 64 位有符号整数 (int64)",
+            doc_index,
+            stream_offset + rev_start,
+        )
+    if rev_value < 0:
+        raise BSONValidationError(
+            f"顶层 rev 必须为非负整数，实际 {rev_value}",
+            doc_index,
+            stream_offset + rev_start,
+        )
+
+    deleted_field = fields.get("deleted")
+    deleted: bool | None = None
+    if deleted_field is not None:
+        d_type, d_start, d_value = deleted_field
+        if d_type != TYPE_BOOLEAN:
+            raise BSONValidationError(
+                "顶层 deleted 若存在必须为布尔值",
+                doc_index,
+                stream_offset + d_start,
+            )
+        deleted = bool(d_value)
+
+    scan.doc_id = id_value
+    scan.rev = int(rev_value)
+    scan.deleted = deleted
+    return scan
+
+
+def count_elements(frame: bytes) -> int:
+    """不建树统计一帧内全部元素（含嵌套容器内元素），仅供规模校验。"""
+    return scan_frame(frame).element_count
+
+
+# ---------------------------------------------------------------------------
 # 流式分帧：内存只与“单篇大小”有关，与文档数量、虚报长度无关
 # ---------------------------------------------------------------------------
 @dataclass
@@ -446,8 +686,167 @@ class FrameReader:
 
 
 # ---------------------------------------------------------------------------
-# 保字节剪枝导出
+# 保字节剪枝导出（字节级流式变换）
 # ---------------------------------------------------------------------------
+_TERM = None  # 路径 Trie 的终结标记（段名均为 str，不会与 None 冲突）
+
+
+def _build_path_trie(paths: set[str]) -> dict:
+    root: dict = {}
+    for path in paths:
+        node = root
+        for segment in path.split("."):
+            node = node.setdefault(segment, {})
+        node[_TERM] = True
+    return root
+
+
+def _value_span_end(buf: bytes, type_byte: int, vpos: int, limit: int) -> int:
+    """按线格式长度字段计算一个元素值的结束位置（不深入容器内部）。"""
+    if type_byte == TYPE_STRING:
+        if vpos + 4 > limit:
+            raise BSONValidationError("读取字符串长度时截断（截断）")
+        length = int.from_bytes(buf[vpos : vpos + 4], "little", signed=True)
+        if length < 1:
+            raise BSONValidationError(
+                f"字符串长度非法: {length}（至少含 1 个终止字节）", -1, vpos
+            )
+        end = vpos + 4 + length
+        if end > limit:
+            raise BSONValidationError("读取字符串内容时截断（截断）", -1, vpos)
+        return end
+    if type_byte == TYPE_BINARY:
+        if vpos + 5 > limit:
+            raise BSONValidationError("读取二进制长度/子类型时截断（截断）", -1, vpos)
+        length = int.from_bytes(buf[vpos : vpos + 4], "little", signed=True)
+        if length < 0:
+            raise BSONValidationError(f"二进制长度为负: {length}", -1, vpos)
+        end = vpos + 5 + length
+        if end > limit:
+            raise BSONValidationError("读取二进制内容时截断（截断）", -1, vpos)
+        return end
+    if type_byte == TYPE_BOOLEAN:
+        return vpos + 1
+    if type_byte == TYPE_NULL:
+        return vpos
+    if type_byte == TYPE_INT32:
+        return vpos + 4
+    if type_byte == TYPE_INT64:
+        return vpos + 8
+    if type_byte in (TYPE_DOCUMENT, TYPE_ARRAY):
+        if vpos + 4 > limit:
+            raise BSONValidationError("读取内层容器长度时截断（截断）", -1, vpos)
+        length = int.from_bytes(buf[vpos : vpos + 4], "little", signed=True)
+        if length < 5:
+            raise BSONValidationError(f"内层容器长度非法: {length}（最小为 5）", -1, vpos)
+        end = vpos + length
+        if end > limit:
+            raise BSONValidationError(
+                f"内层容器声明长度 {length} 越出父边界", -1, vpos
+            )
+        return end
+    raise BSONValidationError(
+        f"不支持或非法的元素类型 0x{type_byte:02x}", -1, vpos - 1
+    )
+
+
+def _prune_container(
+    buf: bytes, start: int, node: dict, is_array: bool
+) -> tuple[bytes, bool]:
+    """变换一个容器（``start`` 指向其 4 字节长度前缀）。
+
+    返回 ``(容器完整线字节（含长度前缀）, 是否发生改动)``。
+    未触及的元素整段 ``buf[elem_start:vend]`` 原样拷贝——类型、键名、
+    值字节与顺序均不变；只有被删除/后代被剪/数组需要重新编号的容器
+    才重建并重新计算长度前缀。巨型但未命中的数组按声明长度整体跳过、
+    整体拷贝，绝不逐元素建树或遍历。
+    """
+    declared = int.from_bytes(buf[start : start + 4], "little", signed=True)
+    cend = start + declared
+    body = bytearray()
+    pos = start + 4
+    out_index = 0
+    dirty = False
+
+    while pos < cend:
+        type_byte = buf[pos]
+        if type_byte == 0x00:
+            pos += 1
+            if pos != cend:
+                raise BSONValidationError(
+                    "容器终止符后仍有多余字节，长度与实际内容不一致", -1, pos
+                )
+            break
+
+        elem_start = pos
+        pos += 1  # 类型字节
+        nul = buf.find(b"\x00", pos, cend)
+        if nul == -1:
+            raise BSONValidationError("键名缺少 NUL 终止符（截断）", -1, pos)
+        seg_bytes = buf[pos:nul]
+        try:
+            segment = seg_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BSONValidationError(
+                f"键名不是合法 UTF-8: {exc.reason}", -1, pos
+            ) from None
+        key_wire = buf[pos : nul + 1]  # 原始 cstring（含 NUL）
+        value_start = nul + 1
+        value_end = _value_span_end(buf, type_byte, value_start, cend)
+
+        child_node = node.get(segment) if node else None
+        exact_hit = bool(child_node is not None and child_node.get(_TERM) is True)
+        has_descendant = bool(
+            child_node is not None and any(k is not _TERM for k in child_node)
+        )
+
+        # 1) 路径精确命中：整元素剔除
+        if exact_hit:
+            dirty = True
+            pos = value_end
+            continue
+
+        # 2) 剔除路径位于某个容器后代中：递归变换该子容器
+        rebuilt: bytes | None = None
+        if type_byte in (TYPE_DOCUMENT, TYPE_ARRAY) and has_descendant:
+            child_out, child_dirty = _prune_container(
+                buf, value_start, child_node, type_byte == TYPE_ARRAY
+            )
+            if child_dirty:
+                rebuilt = child_out
+
+        if rebuilt is not None:
+            dirty = True
+            body.append(type_byte)
+            if is_array:
+                body.extend(str(out_index).encode("ascii"))
+                body.append(0)
+            else:
+                body.extend(key_wire)
+            body.extend(rebuilt)
+        elif is_array:
+            # 数组：存活元素按新位置重新连续编号；键名未变时直接整段拷贝
+            new_key = str(out_index)
+            if segment != new_key:
+                dirty = True
+                body.append(type_byte)
+                body.extend(new_key.encode("ascii"))
+                body.append(0)
+                body.extend(buf[value_start:value_end])
+            else:
+                body.extend(buf[elem_start:value_end])
+        else:
+            # 文档：未触及元素逐字节保留
+            body.extend(buf[elem_start:value_end])
+
+        out_index += 1
+        pos = value_end
+
+    body.append(0)  # 容器终止 NUL
+    container = (len(body) + 4).to_bytes(4, "little", signed=True) + bytes(body)
+    return container, dirty
+
+
 def prune_document(frame: bytes, exclude_paths: set[str]) -> bytes:
     """按点分对象路径剔除字段后导出，保留其余字段的原始类型/字节/顺序。
 
@@ -456,75 +855,24 @@ def prune_document(frame: bytes, exclude_paths: set[str]) -> bytes:
       * 路径各段在文档中按键名、在数组中按十进制下标匹配；
       * 路径不存在时静默跳过（幂等，方便重复导出）；
       * 未触及元素逐字节保留原始线格式（类型与字节不变），
-        仅被改动的外层容器重新计算长度前缀，元素顺序保持原样。
+        仅被改动的外层容器重新计算长度前缀，数组删除元素后键名重新
+        连续编号，元素顺序保持原样。
+
+    实现为字节级单遍变换：未命中的巨型数组/深层容器按长度整体复制，
+    不构建元素树，30 万元素文档上剔除无关小字段也可在毫秒级完成。
     """
+    if isinstance(exclude_paths, str):  # 宽容直接调用
+        exclude_paths = {exclude_paths}
+
     reserved = {"_id", "rev", "deleted"}
-    for p in exclude_paths:
-        if not p or p.split(".")[0] in reserved:
-            raise ValueError(f"路径 {p!r} 非法或命中保留字段 (_id/rev/deleted)")
+    for path in exclude_paths:
+        if not path or path.split(".")[0] in reserved:
+            raise ValueError(f"路径 {path!r} 非法或命中保留字段 (_id/rev/deleted)")
 
-    parsed = parse_document(frame)
-
-    def serialize_container(
-        container_el: Element | None, prefix: str
-    ) -> tuple[bytes, bool]:
-        """序列化一个容器。
-
-        顶层调用 ``container_el=None`` 返回“文档字节”；
-        嵌套调用返回“元素字节”（类型+键名+容器）。
-        保留的标量元素直接取自 ``frame`` 的原始切片，保留原始类型与字节；
-        保留的容器元素递归重建，长度前缀重新计算；数组键名按存活元素
-        重新连续编号（BSON 数组的标准线格式）。
-        """
-        if container_el is None:
-            elements = parsed.elements
-            type_byte = b""
-            name_bytes = b""
-            is_array = False
-        else:
-            elements = container_el.value
-            type_byte = bytes([container_el.type_code])
-            name_bytes = container_el.name.encode("utf-8") + b"\x00"
-            is_array = container_el.type_code == TYPE_ARRAY
-
-        body = bytearray()
-        array_index = 0
-        for el in elements:
-            full = f"{prefix}.{el.name}" if prefix else el.name
-            if full in exclude_paths:
-                continue  # 剔除
-            if is_array:
-                key = str(array_index).encode("utf-8") + b"\x00"
-                array_index += 1
-            else:
-                key = el.name.encode("utf-8") + b"\x00"
-
-            if el.type_code in (TYPE_DOCUMENT, TYPE_ARRAY):
-                raw, _ = serialize_container(el, full)
-                # raw 已含“类型+键名+容器”，但数组需要替换为重新编号的键名：
-                # 去掉 raw 中旧的类型字节后键名段，重建之
-                type_b = raw[:1]
-                # 找到 raw 中键名 NUL
-                nul = raw.index(0, 1)
-                payload = raw[nul + 1 :]
-                body.extend(type_b)
-                body.extend(key)
-                body.extend(payload)
-            else:
-                # 标量：原始元素字节 = 类型 + 旧键名 + 值；替换键名段
-                nul = frame.index(0, el.start + 1)
-                body.append(el.type_code)
-                body.extend(key)
-                body.extend(frame[nul + 1 : el.end])
-        body.append(0)  # 容器终止 NUL
-        container_bytes = (len(body) + 4).to_bytes(4, "little", signed=True) + bytes(body)
-
-        if container_el is None:
-            return container_bytes, True
-        return type_byte + name_bytes + container_bytes, True
-
-    out, _ = serialize_container(None, "")
-    return out
+    trie = _build_path_trie(exclude_paths)
+    out, dirty = _prune_container(frame, 0, trie, is_array=False)
+    # 没有任何命中/改动时逐字节返回原帧（含同一对象，便于幂等快路径）
+    return out if dirty else frame
 
 
 # ---------------------------------------------------------------------------
@@ -622,3 +970,125 @@ def _view_scalar(el: Element) -> object:
     if el.type_code == TYPE_INT64:
         return str(el.value)  # 避免 JS Number 精度丢失
     return el.value
+
+
+#: 树视图每个容器最多展开的子元素数（超大数组/对象只展示开头）
+TREE_VIEW_CAP = 100
+
+
+def _bounded_scalar_view(cur: "_Cursor", type_byte: int) -> object:
+    """从游标位置读取一个标量值并转成前端视图（游标前进到值末）。"""
+    if type_byte == TYPE_STRING:
+        length = cur.read_int32("读取字符串长度")
+        cur.need(length, "读取字符串内容")
+        raw = cur.buf[cur.pos : cur.pos + length]
+        cur.pos += length
+        return raw[:-1].decode("utf-8")
+    if type_byte == TYPE_BINARY:
+        length = cur.read_int32("读取二进制长度")
+        subtype = cur.read_byte("读取二进制子类型")
+        cur.need(length, "读取二进制内容")
+        data = cur.buf[cur.pos : cur.pos + length]
+        cur.pos += length
+        return {
+            "subtype": subtype,
+            "size": length,
+            "base64": _base64.b64encode(data[:64]).decode("ascii"),
+            "truncated": length > 64,
+        }
+    if type_byte == TYPE_BOOLEAN:
+        return cur.read_byte("读取布尔值") == 0x01
+    if type_byte == TYPE_NULL:
+        return None
+    if type_byte == TYPE_INT32:
+        return cur.read_int32()
+    if type_byte == TYPE_INT64:
+        return str(cur.read_int64())  # 避免 JS Number 精度丢失
+    raise BSONValidationError(f"非法元素类型 0x{type_byte:02x}")
+
+
+def _bounded_container_view(
+    cur: "_Cursor", depth: int, is_array: bool, cap: int
+) -> tuple[list[dict], int, bool]:
+    """有界构建一个容器的树视图，返回 ``(展示节点, 子元素总数, 是否截断)``。
+
+    超出 ``cap`` 的子元素只按长度字段 O(1) 跳过（不解码、不建对象），
+    因此 30 万元素数组的树视图也是线性轻量的。
+    """
+    if depth > MAX_DEPTH:
+        raise cur._err(f"嵌套深度超过上限 {MAX_DEPTH}")
+    len_pos = cur.pos
+    declared_len = cur.read_int32("读取容器长度")
+    if declared_len < 5:
+        raise cur._err(f"容器长度非法: {declared_len}（最小为 5）", len_pos)
+    body_end = len_pos + declared_len
+    if body_end > cur.end:
+        raise cur._err(
+            f"容器声明长度 {declared_len} 越出父边界（父容器结束于偏移 {cur.end}）",
+            len_pos,
+        )
+
+    nodes: list[dict] = []
+    total = 0
+    while cur.pos < body_end:
+        type_byte = cur.buf[cur.pos]
+        if type_byte == 0x00:
+            cur.pos += 1
+            if cur.pos != body_end:
+                raise cur._err("容器终止符后仍有多余字节，长度与实际内容不一致")
+            break
+
+        elem_start = cur.pos
+        cur.pos += 1  # 类型字节
+        name_nul = cur.buf.find(b"\x00", cur.pos, body_end)
+        if name_nul == -1:
+            raise cur._err("键名缺少 NUL 终止符（截断）", cur.pos)
+        if total < cap:
+            name = cur.buf[cur.pos:name_nul].decode("utf-8")
+        cur.pos = name_nul + 1  # 跳过键名 cstring
+        value_start = cur.pos
+
+        total += 1
+        if total <= cap:
+            if type_byte in (TYPE_DOCUMENT, TYPE_ARRAY):
+                sub_len = int.from_bytes(
+                    cur.buf[value_start : value_start + 4], "little", signed=True
+                )
+                sub = cur.sub_cursor(value_start, sub_len)
+                child_nodes, child_total, child_trunc = _bounded_container_view(
+                    sub, depth + 1, type_byte == TYPE_ARRAY, cap
+                )
+                cur.pos = value_start + sub_len
+                node: dict = {
+                    "name": name,
+                    "type": TYPE_NAMES[type_byte],
+                    "value": child_nodes,
+                }
+                if child_trunc:
+                    node["child_total"] = child_total
+                    node["truncated"] = True
+            else:
+                node = {
+                    "name": name,
+                    "type": TYPE_NAMES[type_byte],
+                    "value": _bounded_scalar_view(cur, type_byte),
+                }
+            nodes.append(node)
+        else:
+            # 未展示的兄弟元素：按线格式长度直接跳到值末
+            cur.pos = _value_span_end(cur.buf, type_byte, value_start, body_end)
+            _ = elem_start  # 位置仅用于潜在错误定位
+
+    return nodes, total, total > cap
+
+
+def view_document_bounded(frame: bytes, cap: int = TREE_VIEW_CAP) -> list[dict]:
+    """超大文档的有界类型树视图（供前端“结构”弹窗，避免全量建树/渲染）。"""
+    if len(frame) < 4:
+        raise BSONValidationError("帧长度不足 4 字节（截断）")
+    declared = int.from_bytes(frame[:4], "little", signed=True)
+    if declared != len(frame) or declared < 5:
+        raise BSONValidationError("顶层文档长度非法或与帧长不一致")
+    cur = _Cursor(frame, -1, 0, 0, len(frame))
+    nodes, _total, _trunc = _bounded_container_view(cur, 0, False, cap)
+    return nodes

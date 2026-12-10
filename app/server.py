@@ -186,12 +186,18 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                 frame, meta = store.get_record_frame(doc_id)
             except KeyError:
                 return self._error(HTTPStatus.NOT_FOUND, "记录不存在")
-            parsed = bson.parse_document(frame)
+            parsed = bson.parse_document(frame) if len(frame) <= 256 * 1024 else None
             if self._query("view", "") == "tree":
+                if parsed is not None:
+                    tree = bson.to_viewable(parsed.elements)
+                else:
+                    # 超大文档：有界树视图，避免全量建树与浏览器渲染 30 万节点
+                    tree = bson.view_document_bounded(frame)
                 return self._json(
                     {
                         "meta": meta,
-                        "tree": bson.to_viewable(parsed.elements),
+                        "tree": tree,
+                        "tree_capped": parsed is None,
                     }
                 )
             self.send_response(200)
@@ -207,14 +213,31 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
         # ---- 样本 ----------------------------------------------------
         def _sample_download(self) -> None:
             key = self._query("key")
-            try:
-                body = samples.generate_sample(key)
-                name = next(s.filename for s in samples.SAMPLES if s.key == key)
-            except (KeyError, StopIteration):
+            sample = samples.get_sample(key)
+            if sample is None:
                 return self._error(HTTPStatus.NOT_FOUND, "样本不存在")
+            if sample.large:
+                # 规模样本按需分块生成 + chunked 输出，服务端不整份缓冲
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{sample.filename}"'
+                )
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    for chunk in samples.iter_sample(key):
+                        self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii"))
+                        self.wfile.write(chunk)
+                        self.wfile.write(b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                return
+            body = samples.generate_sample(key)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Disposition", f'attachment; filename="{sample.filename}"')
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

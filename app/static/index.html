@@ -86,14 +86,14 @@
 
   <!-- 样本 -->
   <section>
-    <h2>② 合法与畸形样本 <span class="tag">下载后可直接上传，验证拒收与统计</span></h2>
+    <h2>② 合法与畸形样本 <span class="tag">下载后可直接上传，验证拒收与统计；含 10 万篇小文档批次与 30 万元素 / 100 层嵌套大文档（合法 + 尾部越界 / 截断 / 非法类型）</span></h2>
     <table>
       <thead><tr><th>样本</th><th>说明</th><th>预期</th><th style="width:210px"></th></tr></thead>
       <tbody id="sampleRows"></tbody>
     </table>
     <div class="row" style="margin-top:12px">
       <button class="ghost" id="oversizeBtn">下载超限样本（声明 16 MiB+1 KiB，流式生成）</button>
-      <span class="hint">上传该样本应立即拒收且进程内存不膨胀</span>
+      <span class="hint">上传该样本应立即拒收且进程内存不膨胀；规模样本处理的额外内存增量 ≤ 32 MiB，无关路径剪枝单篇 ≤ 0.5 秒。</span>
     </div>
   </section>
 
@@ -301,7 +301,10 @@ function renderTree(nodes, prefix) {
     const t = n.type;
     let v = n.value;
     if (t === "document" || t === "array") {
-      return `<div><span class="k">${esc(n.name)}</span> <span class="t">${t}(${Array.isArray(v)?v.length:Object.keys(v).length})</span></div>${renderTree(v, prefix + ".")}`;
+      const total = (n.child_total != null) ? n.child_total
+        : (Array.isArray(v) ? v.length : Object.keys(v || {}).length);
+      const capNote = n.truncated ? ` <span class="warn">（共 ${fmtNum(total)} 项，仅展开前 ${v.length} 项）</span>` : "";
+      return `<div><span class="k">${esc(n.name)}</span> <span class="t">${t}(${fmtNum(total)})</span>${capNote}</div>${renderTree(v, prefix + ".")}`;
     }
     if (t === "binary") v = `binary(sub=${v.subtype}, ${v.size}B${v.truncated?", 预览截断":""}) ${esc(v.base64)}`;
     else if (t === "string") v = '"' + esc(n.value) + '"';
