@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BSON 冷备归并工作台</title>
+<style>
+  :root {
+    --bg: #0f141b; --panel: #171e28; --panel2: #1d2632; --line: #2a3646;
+    --text: #e6edf3; --muted: #8b98a8; --accent: #4f9cf9; --ok: #3fb950;
+    --warn: #d29922; --bad: #f85149; --chip: #243447;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+    font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",Segoe UI,sans-serif; }
+  header { padding:18px 28px; border-bottom:1px solid var(--line);
+    display:flex; align-items:baseline; gap:14px; background:var(--panel); }
+  header h1 { font-size:19px; margin:0; }
+  header .sub { color:var(--muted); font-size:12.5px; }
+  main { max-width:1240px; margin:0 auto; padding:22px 24px 60px; }
+  .grid { display:grid; gap:16px; }
+  .cards { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); margin-bottom:18px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card .n { font-size:24px; font-weight:700; }
+  .card .l { color:var(--muted); font-size:12px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:18px 20px; margin-bottom:18px; }
+  section h2 { margin:0 0 12px; font-size:15.5px; display:flex; align-items:center; gap:10px; }
+  section h2 .tag { font-size:11px; color:var(--muted); font-weight:400; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px;
+    padding:8px 14px; font-size:13px; cursor:pointer; }
+  button.ghost { background:var(--chip); color:var(--text); }
+  button.danger { background:var(--bad); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  input[type=text], input[type=search] { background:var(--panel2); border:1px solid var(--line);
+    color:var(--text); border-radius:8px; padding:8px 10px; font-size:13px; width:100%; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  tr:hover td { background:var(--panel2); }
+  .chip { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11.5px;
+    background:var(--chip); color:var(--muted); }
+  .chip.ok { color:var(--ok); } .chip.warn { color:var(--warn); } .chip.bad { color:var(--bad); }
+  .drop { border:1.5px dashed var(--line); border-radius:10px; padding:26px; text-align:center;
+    color:var(--muted); cursor:pointer; transition:.15s; }
+  .drop.hover { border-color:var(--accent); background:var(--panel2); color:var(--text); }
+  .muted { color:var(--muted); } .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .result { margin-top:12px; border-radius:10px; padding:12px 14px; font-size:13px;
+    background:var(--panel2); border:1px solid var(--line); max-height:340px; overflow:auto; }
+  .result.ok { border-color:var(--ok); } .result.bad { border-color:var(--bad); }
+  .err-table td { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; }
+  .pager { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--line);
+    border-radius:12px; max-width:760px; width:92%; padding:0; }
+  dialog::backdrop { background:rgba(0,0,0,.55); }
+  .dlg-head { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; }
+  .dlg-body { padding:16px 20px; max-height:60vh; overflow:auto; }
+  .tree { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px; }
+  .tree .k { color:#79c0ff; } .tree .t { color:var(--muted); } .tree .v { color:#a5d6ff; }
+  .tree .indent { padding-left:18px; border-left:1px solid var(--line); margin-left:5px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  label.chk { display:flex; gap:6px; align-items:center; color:var(--muted); font-size:13px; }
+  .sample-desc { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BSON 冷备归并工作台</h1>
+  <span class="sub">仅收 BSON v1.1 · string/document/array/binary/boolean/null/int32/int64 · 单篇 ≤ 16 MiB · 流式处理，内存有界</span>
+</header>
+<main>
+  <div class="grid cards" id="cards"></div>
+
+  <!-- 上传 -->
+  <section>
+    <h2>① 分批上传冷备 <span class="tag">可一次选多个 .bson，按文件顺序逐批摄取；任一批非法则该批整批拒收，现库不变</span></h2>
+    <div class="drop" id="drop">
+      点击选择或拖拽 <b>.bson</b> 文件到此处（可多选）
+      <input type="file" id="fileInput" accept=".bson,application/octet-stream" multiple hidden />
+    </div>
+    <div class="hint">上传即严格校验：编码非法 / 内层越出父边界 / 同层重名键 / 超限 / 必填不符 / 截断，将报告文档号、字节偏移与原因。</div>
+    <div id="uploadResults"></div>
+  </section>
+
+  <!-- 样本 -->
+  <section>
+    <h2>② 合法与畸形样本 <span class="tag">下载后可直接上传，验证拒收与统计</span></h2>
+    <table>
+      <thead><tr><th>样本</th><th>说明</th><th>预期</th><th style="width:210px"></th></tr></thead>
+      <tbody id="sampleRows"></tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <button class="ghost" id="oversizeBtn">下载超限样本（声明 16 MiB+1 KiB，流式生成）</button>
+      <span class="hint">上传该样本应立即拒收且进程内存不膨胀</span>
+    </div>
+  </section>
+
+  <!-- 批次 -->
+  <section>
+    <h2>③ 批次与撤回 <span class="tag">撤回仅作用于最近一个未撤回批次（LIFO），还原原记录 / 原墓碑 / 未出现态</span></h2>
+    <table>
+      <thead><tr><th>#</th><th>文件</th><th>状态</th><th>文档数</th><th>采纳</th><th>陈旧</th><th>复活拦截</th><th>字节</th><th>时间</th><th></th></tr></thead>
+      <tbody id="batchRows"></tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <button class="danger" id="withdrawBtn">撤回最近批次</button>
+      <button class="ghost" id="refreshBtn">刷新</button>
+    </div>
+  </section>
+
+  <!-- 记录 -->
+  <section>
+    <h2>④ 当前有效文档 <span class="tag">墓碑默认可见标记但记录隐藏；点“结构”查看带类型视图，点“原件”下载原始 BSON</span></h2>
+    <div class="row" style="margin-bottom:10px">
+      <label class="chk"><input type="checkbox" id="includeHidden" checked /> 包含墓碑（隐藏记录）</label>
+    </div>
+    <table>
+      <thead><tr><th>_id</th><th>rev</th><th>状态</th><th>来源批次</th><th>更新时间</th><th style="width:170px"></th></tr></thead>
+      <tbody id="recordRows"></tbody>
+    </table>
+    <div class="pager">
+      <button class="ghost" id="prevPage">上一页</button>
+      <span class="muted" id="pageInfo"></span>
+      <button class="ghost" id="nextPage">下一页</button>
+    </div>
+  </section>
+
+  <!-- 导出 -->
+  <section>
+    <h2>⑤ 流式导出 .bson <span class="tag">可剔除 _id/rev/deleted 之外的点分对象路径；其余保原类型、字节与顺序，重算外层长度</span></h2>
+    <div class="row">
+      <input type="text" id="excludePaths" placeholder="逗号分隔的点分路径，如 profile.city, tags.0, avatar" style="flex:1" />
+      <label class="chk"><input type="checkbox" id="exportHidden" /> 包含墓碑</label>
+      <button id="exportBtn">导出 .bson</button>
+    </div>
+    <div class="hint">导出文件合入空库与当前视图一致；保留字段 _id / rev / deleted 不可剔除。</div>
+  </section>
+</main>
+
+<dialog id="treeDlg">
+  <div class="dlg-head"><b id="treeTitle">文档结构</b><button class="ghost" id="treeClose">关闭</button></div>
+  <div class="dlg-body"><div class="tree" id="treeBody"></div></div>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PAGE_SIZE = 25;
+let pageOffset = 0;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const ct = r.headers.get("content-type") || "";
+  const body = ct.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw Object.assign(new Error(body.error || r.statusText), { body, status: r.status });
+  return body;
+}
+const fmtNum = (n) => Number(n).toLocaleString("zh-CN");
+const fmtBytes = (n) => n < 1024 ? n + " B"
+  : n < 1048576 ? (n/1024).toFixed(1) + " KiB"
+  : (n/1048576).toFixed(2) + " MiB";
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function loadStats() {
+  const s = await api("/api/stats");
+  const cards = [
+    ["当前文档总数", s.current_total], ["可见记录", s.visible],
+    ["隐藏墓碑", s.hidden_tombstones], ["累计接收文档", s.documents_seen],
+    ["陈旧文档", s.stale_total], ["复活拦截", s.revived_blocked_total],
+    ["活跃批次", s.active_batches], ["单篇上限", fmtBytes(s.max_doc_bytes)],
+  ];
+  $("cards").innerHTML = cards.map(([l,n]) =>
+    `<div class="card"><div class="n">${fmtNum(n)}</div><div class="l">${l}</div></div>`).join("");
+}
+
+async function loadBatches() {
+  const rows = await api("/api/batches?limit=100");
+  $("batchRows").innerHTML = rows.length ? rows.map(b => `
+    <tr>
+      <td class="mono">#${b.id}</td>
+      <td class="mono">${esc(b.filename)}</td>
+      <td>${b.status === "active" ? '<span class="chip ok">活跃</span>' : '<span class="chip warn">已撤回</span>'}</td>
+      <td>${b.doc_count}</td><td class="ok">${b.accepted_count}</td>
+      <td class="warn">${b.stale_count}</td><td class="bad">${b.revived_blocked_count}</td>
+      <td>${fmtBytes(b.byte_size)}</td><td class="muted">${b.created_at.replace("T"," ").replace("+00:00","")}</td>
+      <td>${b.status === "active" ? `<button class="ghost" onclick="withdraw(${b.id})">撤回</button>` : ""}</td>
+    </tr>`).join("") : `<tr><td colspan="10" class="muted">暂无批次</td></tr>`;
+}
+
+async function loadRecords() {
+  const inc = $("includeHidden").checked ? "1" : "0";
+  const d = await api(`/api/records?limit=${PAGE_SIZE}&offset=${pageOffset}&include_hidden=${inc}`);
+  $("recordRows").innerHTML = d.items.length ? d.items.map(r => `
+    <tr>
+      <td class="mono">${esc(r.doc_id)}</td>
+      <td class="mono">${r.rev}</td>
+      <td>${r.hidden ? '<span class="chip bad">墓碑（隐藏）</span>'
+            : r.deleted ? '<span class="chip warn">deleted</span>'
+            : '<span class="chip ok">可见</span>'}</td>
+      <td class="mono">#${r.batch_id}</td>
+      <td class="muted">${r.updated_at.replace("T"," ").replace("+00:00","")}</td>
+      <td>
+        <button class="ghost" onclick='showTree(${JSON.stringify(r.doc_id)})'>结构</button>
+        <a href="/api/records/raw?doc_id=${encodeURIComponent(r.doc_id)}" style="margin-left:6px">原件</a>
+      </td>
+    </tr>`).join("") : `<tr><td colspan="6" class="muted">无记录</td></tr>`;
+  $("pageInfo").textContent = `共 ${d.total} 条，第 ${pageOffset / PAGE_SIZE + 1} / ${Math.max(1, Math.ceil(d.total / PAGE_SIZE))} 页`;
+  $("prevPage").disabled = pageOffset === 0;
+  $("nextPage").disabled = pageOffset + PAGE_SIZE >= d.total;
+}
+
+async function loadSamples() {
+  const list = await api("/api/samples");
+  $("sampleRows").innerHTML = list.map(s => `
+    <tr>
+      <td class="mono">${s.kind === "valid" ? '<span class="chip ok">合法</span>' : '<span class="chip bad">畸形</span>'} ${esc(s.filename)}</td>
+      <td class="sample-desc">${esc(s.description)}</td>
+      <td class="muted">${esc(s.expect)}</td>
+      <td>
+        <a href="/api/samples/download?key=${s.key}">下载</a>
+        <button class="ghost" style="margin-left:8px" onclick="uploadSample('${s.key}','${esc(s.filename)}')">直接上传</button>
+      </td>
+    </tr>`).join("");
+}
+
+// ---- 上传 ----
+const drop = $("drop"), fileInput = $("fileInput");
+drop.onclick = () => fileInput.click();
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("hover"); };
+drop.ondragleave = () => drop.classList.remove("hover");
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("hover"); handleFiles(e.dataTransfer.files); };
+fileInput.onchange = () => handleFiles(fileInput.files);
+
+async function handleFiles(files) {
+  for (const f of files) await uploadOne(f);
+  fileInput.value = "";
+  await refreshAll();
+}
+
+function uploadOne(file) {
+  return new Promise((resolve) => {
+    const box = document.createElement("div");
+    box.className = "result";
+    box.innerHTML = `<div>⏳ 上传中 <b>${esc(file.name)}</b>（${fmtBytes(file.size)}）…</div>`;
+    $("uploadResults").prepend(box);
+    fetch(`/api/batches?filename=${encodeURIComponent(file.name)}`, { method:"POST", body:file })
+      .then(async (r) => {
+        const d = await r.json();
+        if (r.ok) {
+          box.classList.add("ok");
+          box.innerHTML = `<div>✅ 已接受批次 <span class="mono">#${d.batch.id}</span>：<b>${esc(file.name)}</b></div>
+            <div class="hint">文档 ${d.stats.total} 篇 · 采纳 ${d.stats.accepted} · 陈旧 ${d.stats.stale} · 复活拦截 ${d.stats.revived_blocked}</div>`;
+        } else {
+          box.classList.add("bad");
+          const errs = (d.errors || []).map(e =>
+            `<tr><td>${e.doc_index}</td><td>${e.offset}</td><td>${esc(e.reason)}</td></tr>`).join("");
+          box.innerHTML = `<div>⛔ <b>${esc(file.name)}</b>：${esc(d.error || "整批拒收")}</div>
+            <table class="err-table" style="margin-top:8px"><thead><tr><th>文档号</th><th>字节偏移</th><th>原因</th></tr></thead><tbody>${errs}</tbody></table>`;
+        }
+      })
+      .catch((e) => { box.classList.add("bad"); box.innerHTML = `<div>⛔ 网络错误：${esc(e.message)}</div>`; })
+      .finally(resolve);
+  });
+}
+
+async function uploadSample(key, filename) {
+  const r = await fetch(`/api/samples/download?key=${key}`);
+  const blob = await r.blob();
+  await uploadOne(new File([blob], filename, { type:"application/octet-stream" }));
+  await refreshAll();
+}
+
+async function withdraw(id) {
+  if (!confirm(`确认撤回批次 #${id}？该批次造成的变更将精确还原。`)) return;
+  try {
+    await api("/api/batches/withdraw", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(id == null ? {} : { batch_id: id }),
+    });
+  } catch (e) { alert(e.message); }
+  await refreshAll();
+}
+$("withdrawBtn").onclick = () => withdraw(null);
+$("refreshBtn").onclick = refreshAll;
+$("includeHidden").onchange = () => { pageOffset = 0; loadRecords(); };
+$("prevPage").onclick = () => { pageOffset = Math.max(0, pageOffset - PAGE_SIZE); loadRecords(); };
+$("nextPage").onclick = () => { pageOffset += PAGE_SIZE; loadRecords(); };
+
+// ---- 结构查看 ----
+async function showTree(docId) {
+  const d = await api(`/api/records/raw?view=tree&doc_id=${encodeURIComponent(docId)}`);
+  $("treeTitle").textContent = `文档结构 — ${docId}（批次 #${d.meta.batch_id}，rev=${d.meta.rev}）`;
+  $("treeBody").innerHTML = renderTree(d.tree, "");
+  $("treeDlg").showModal();
+}
+$("treeClose").onclick = () => $("treeDlg").close();
+
+function renderTree(nodes, prefix) {
+  return `<div class="indent">${nodes.map(n => {
+    const t = n.type;
+    let v = n.value;
+    if (t === "document" || t === "array") {
+      return `<div><span class="k">${esc(n.name)}</span> <span class="t">${t}(${Array.isArray(v)?v.length:Object.keys(v).length})</span></div>${renderTree(v, prefix + ".")}`;
+    }
+    if (t === "binary") v = `binary(sub=${v.subtype}, ${v.size}B${v.truncated?", 预览截断":""}) ${esc(v.base64)}`;
+    else if (t === "string") v = '"' + esc(n.value) + '"';
+    return `<div><span class="k">${esc(n.name)}</span> <span class="t">${t}</span> <span class="v">${esc(String(v))}</span></div>`;
+  }).join("")}</div>`;
+}
+
+// ---- 导出 ----
+$("exportBtn").onclick = () => {
+  const exclude = $("excludePaths").value.trim();
+  const hidden = $("exportHidden").checked ? "1" : "0";
+  const q = new URLSearchParams();
+  if (exclude) q.set("exclude", exclude);
+  q.set("include_hidden", hidden);
+  q.set("name", "merged-export.bson");
+  window.location = `/api/export?${q.toString()}`;
+};
+$("oversizeBtn").onclick = () => { window.location = "/api/samples/oversize"; };
+
+async function refreshAll() {
+  await Promise.all([loadStats(), loadBatches(), loadRecords()]);
+}
+refreshAll();
+loadSamples();
+</script>
+</body>
+</html>
